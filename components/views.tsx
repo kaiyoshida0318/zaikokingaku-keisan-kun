@@ -2,6 +2,7 @@
 
 import { Fragment, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import Modal from "./Modal";
+import { REP_CODE_LIST_ID, RepCodeCell, RepCodeOptions, type RepChangeHandler } from "./RepCode";
 import PeriodBar, { inPeriod, periodLabel, resolvePeriod, type Period } from "./PeriodBar";
 import {
   fetchLots,
@@ -450,12 +451,14 @@ export function TrendView({
 /* ------------------------------------------------------------------ */
 
 type ProductFilter = "stock" | "all" | "review";
-type ProductSortKey = "code" | "name" | "store" | "qty" | "value" | "avg" | "latest" | "status";
+type ProductSortKey = "rep" | "code" | "name" | "store" | "qty" | "value" | "avg" | "latest" | "status";
 type SortDir = "asc" | "desc";
 
 // 列の並び・初期の幅。見出しをクリックで並び替え（数値の列は最初は大きい順、文字の列は昇順から）、
 // 見出しの右端をドラッグで幅を変えられる。最後の列（状態）は残りの幅を使う。
 const productColumns: { key: ProductSortKey; label: string; num?: boolean; firstDir: SortDir; width: number }[] = [
+  // 代表商品コード：同じ商品の型番違いをくくるコード。決めていない商品は商品コードと同じ。セルを押すと直せる
+  { key: "rep", label: "代表商品コード", firstDir: "asc", width: 170 },
   { key: "code", label: "商品コード", firstDir: "asc", width: 210 },
   { key: "name", label: "商品名", firstDir: "asc", width: 260 },
   { key: "value", label: "在庫金額", num: true, firstDir: "desc", width: 130 },
@@ -466,14 +469,14 @@ const productColumns: { key: ProductSortKey; label: string; num?: boolean; first
   { key: "status", label: "状態", firstDir: "desc", width: 90 },
 ];
 
-const MIN_COL_WIDTH = 60;
+export const MIN_COL_WIDTH = 60;
 
 /**
  * 列幅をドラッグで変えるためのフック。変えた幅だけをこのブラウザに保存し、ほかの列は初期の幅。
  * 列が後から増えても（在庫推移(表)の店舗の列など）そのまま使える。
  * widthOf(key) で幅、startResize を見出しのつまみの onPointerDown に、reset をダブルクリックに渡す。
  */
-function useColumnWidths(storageKey: string, defaults: Record<string, number>) {
+export function useColumnWidths(storageKey: string, defaults: Record<string, number>) {
   const [saved, setSaved] = useState<Record<string, number>>({});
 
   useEffect(() => {
@@ -533,7 +536,7 @@ function useColumnWidths(storageKey: string, defaults: Record<string, number>) {
 }
 
 /** 列幅のつまみ（見出しの右端） */
-function ColResizer({
+export function ColResizer({
   label,
   onStart,
   onReset,
@@ -557,11 +560,12 @@ function ColResizer({
 }
 
 // 文字の中の数字は数の大きさで並べる（商品2 → 商品10）
-const textCollator = new Intl.Collator("ja", { numeric: true, sensitivity: "base" });
+export const textCollator = new Intl.Collator("ja", { numeric: true, sensitivity: "base" });
 
 function compareProducts(a: ProductRow, b: ProductRow, key: ProductSortKey): number {
   // 原価が空（null）の行は、昇順・降順どちらでも最後に回す（呼び出し側で処理）
   switch (key) {
+    case "rep": return textCollator.compare(a.repCode, b.repCode);
     case "code": return textCollator.compare(a.productCodeLc, b.productCodeLc);
     case "name": return textCollator.compare(a.productName, b.productName);
     case "store": return textCollator.compare(a.store, b.store);
@@ -591,6 +595,7 @@ export function StoreBadge({ store, order }: { store: string; order: string[] })
 }
 
 const IMAGE_COL_WIDTH = 64;
+const CHECK_COL_WIDTH = 44;
 
 /** 商品画像（商品DBと同じ画像）。ないときは空の枠。押すと大きく表示 */
 function ProductThumb({ row, onPreview }: { row: ProductRow; onPreview: (row: ProductRow) => void }) {
@@ -617,8 +622,21 @@ function ProductThumb({ row, onPreview }: { row: ProductRow; onPreview: (row: Pr
   );
 }
 
-export function ProductsView({ products, top }: { products: ProductRow[]; top: ReactNode }) {
+export function ProductsView({
+  products,
+  onRepChange,
+  top,
+}: {
+  products: ProductRow[];
+  onRepChange: RepChangeHandler;
+  top: ReactNode;
+}) {
   const [query, setQuery] = useState("");
+  // 代表商品コードのまとめて編集：チェックした商品に同じ代表商品コードを付ける
+  const [bulkMode, setBulkMode] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkRep, setBulkRep] = useState("");
+  const [bulkSaving, setBulkSaving] = useState(false);
   const [filter, setFilter] = useState<ProductFilter>("stock");
   const [storeFilter, setStoreFilter] = useState<string | null>(null);
   const [preview, setPreview] = useState<ProductRow | null>(null);
@@ -628,7 +646,7 @@ export function ProductsView({ products, top }: { products: ProductRow[]; top: R
   );
   // 最後の列（状態）以外の幅の合計。画面より広くなったら横にスクロールする
   const fixedWidth =
-    IMAGE_COL_WIDTH + productColumns.slice(0, -1).reduce((sum, col) => sum + columnWidths.widthOf(col.key), 0);
+    (bulkMode ? CHECK_COL_WIDTH : 0) + IMAGE_COL_WIDTH + productColumns.slice(0, -1).reduce((sum, col) => sum + columnWidths.widthOf(col.key), 0);
   const [sort, setSort] = useState<{ key: ProductSortKey; dir: SortDir }>({ key: "value", dir: "desc" });
 
   function toggleSort(key: ProductSortKey) {
@@ -648,7 +666,7 @@ export function ProductsView({ products, top }: { products: ProductRow[]; top: R
       if (filter === "review" && !row.needsReview) return false;
       if (storeFilter !== null && row.store !== storeFilter) return false;
       if (!q) return true;
-      return row.productCodeLc.includes(q) || row.productName.toLowerCase().includes(q);
+      return row.productCodeLc.includes(q) || row.productName.toLowerCase().includes(q) || row.repCode.toLowerCase().includes(q);
     });
     const sign = sort.dir === "asc" ? 1 : -1;
     return filtered.sort(
@@ -670,11 +688,49 @@ export function ProductsView({ products, top }: { products: ProductRow[]; top: R
   const totalQty = rows.reduce((sum, row) => sum + row.qty, 0);
   const reviewCount = products.filter((row) => row.needsReview).length;
 
+  // まとめて編集：選んだ商品（絞り込みで見えなくなっても選んだまま）
+  const selectedRows = useMemo(() => products.filter((row) => selected.has(row.productCodeLc)), [products, selected]);
+  const allShownSelected = rows.length > 0 && rows.every((row) => selected.has(row.productCodeLc));
+  function toggleSelected(codeLc: string) {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(codeLc)) next.delete(codeLc);
+      else next.add(codeLc);
+      return next;
+    });
+  }
+  function toggleAllShown() {
+    setSelected((current) => {
+      const next = new Set(current);
+      for (const row of rows) {
+        if (allShownSelected) next.delete(row.productCodeLc);
+        else next.add(row.productCodeLc);
+      }
+      return next;
+    });
+  }
+  async function applyBulk(repCode: string) {
+    if (selectedRows.length === 0 || bulkSaving) return;
+    setBulkSaving(true);
+    const ok = await onRepChange(selectedRows, repCode);
+    setBulkSaving(false);
+    if (ok) {
+      setSelected(new Set());
+      setBulkRep("");
+    }
+  }
+  function closeBulk() {
+    setBulkMode(false);
+    setSelected(new Set());
+    setBulkRep("");
+  }
+
   function exportCsv() {
     downloadBlob(
       csvBlob(
-        ["商品コード", "商品名", "店舗", "商品分類タグ", "在庫数", "在庫金額", "平均原価", "最新の便の原価", "残っている便の数", "要確認"],
+        ["代表商品コード", "商品コード", "商品名", "店舗", "商品分類タグ", "在庫数", "在庫金額", "平均原価", "最新の便の原価", "残っている便の数", "要確認"],
         rows.map((row) => [
+          row.repCode,
           row.productCode,
           row.productName,
           row.store,
@@ -702,7 +758,7 @@ export function ProductsView({ products, top }: { products: ProductRow[]; top: R
               <span>⌕</span>
               <input
                 type="search"
-                placeholder="商品コード・商品名で検索..."
+                placeholder="コード・代表商品コード・商品名で検索"
                 value={query}
                 onChange={(event) => {
                   setQuery(event.target.value);
@@ -749,6 +805,14 @@ export function ProductsView({ products, top }: { products: ProductRow[]; top: R
             </span>
             <button
               type="button"
+              className={`btn-secondary ${bulkMode ? "is-on" : ""}`}
+              onClick={() => (bulkMode ? closeBulk() : setBulkMode(true))}
+              title="チェックした商品に、同じ代表商品コードをまとめて付けます"
+            >
+              ✎ 代表商品コードをまとめて編集
+            </button>
+            <button
+              type="button"
               className="btn-add"
               onClick={exportCsv}
               disabled={rows.length === 0}
@@ -757,6 +821,54 @@ export function ProductsView({ products, top }: { products: ProductRow[]; top: R
               ⤓ CSV出力
             </button>
           </div>
+          <RepCodeOptions products={products} />
+          {bulkMode && (
+            <div className="bulk-bar">
+              <strong>{count(selectedRows.length)}商品を選択中</strong>
+              <button type="button" className="text-btn" onClick={toggleAllShown} disabled={rows.length === 0}>
+                {allShownSelected ? `表示中の${count(rows.length)}商品の選択を外す` : `表示中の${count(rows.length)}商品をすべて選択`}
+              </button>
+              {selectedRows.length > 0 && (
+                <button type="button" className="text-btn" onClick={() => setSelected(new Set())}>
+                  選択をすべて外す
+                </button>
+              )}
+              <div className="toolbar-spacer" />
+              <label className="bulk-field">
+                <span>代表商品コード</span>
+                <input
+                  className="rep-input"
+                  value={bulkRep}
+                  list={REP_CODE_LIST_ID}
+                  placeholder="例：sika"
+                  onChange={(event) => setBulkRep(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && bulkRep.trim()) void applyBulk(bulkRep);
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={selectedRows.length === 0 || !bulkRep.trim() || bulkSaving}
+                onClick={() => void applyBulk(bulkRep)}
+              >
+                {bulkSaving ? "保存中…" : "選んだ商品に付ける"}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={selectedRows.length === 0 || bulkSaving}
+                onClick={() => void applyBulk("")}
+                title="選んだ商品の代表商品コードを、それぞれの商品コードと同じに戻します"
+              >
+                商品コードに戻す
+              </button>
+              <button type="button" className="text-btn" onClick={closeBulk}>
+                閉じる
+              </button>
+            </div>
+          )}
           {rows.length === 0 ? (
             <div className="empty-state">
               <div className="empty-icon">📭</div>
@@ -771,6 +883,7 @@ export function ProductsView({ products, top }: { products: ProductRow[]; top: R
             <div className="tbl-wrap">
               <table className="tbl tbl--resizable" style={{ minWidth: fixedWidth + MIN_COL_WIDTH + 30 }}>
                 <colgroup>
+                  {bulkMode && <col style={{ width: CHECK_COL_WIDTH }} />}
                   <col style={{ width: IMAGE_COL_WIDTH }} />
                   {productColumns.map((col, i) => (
                     <col
@@ -781,6 +894,17 @@ export function ProductsView({ products, top }: { products: ProductRow[]; top: R
                 </colgroup>
                 <thead>
                   <tr>
+                    {bulkMode && (
+                      <th className="check-cell">
+                        <input
+                          type="checkbox"
+                          checked={allShownSelected}
+                          onChange={toggleAllShown}
+                          aria-label="表示中の商品をすべて選択"
+                          title="表示中の商品をすべて選択"
+                        />
+                      </th>
+                    )}
                     <th className="thumb-cell" aria-label="画像" />
                     {productColumns.map((col, i) => {
                       const active = sort.key === col.key;
@@ -823,11 +947,32 @@ export function ProductsView({ products, top }: { products: ProductRow[]; top: R
                           className={`row-clickable ${isOpen ? "is-open" : ""}`}
                           onClick={() => setExpanded(isOpen ? null : row.productCodeLc)}
                         >
+                          {bulkMode && (
+                            <td className="check-cell" onClick={(event) => event.stopPropagation()}>
+                              <input
+                                type="checkbox"
+                                checked={selected.has(row.productCodeLc)}
+                                onChange={() => toggleSelected(row.productCodeLc)}
+                                aria-label={`${row.productCode} を選択`}
+                              />
+                            </td>
+                          )}
                           <td className="thumb-cell">
                             <ProductThumb row={row} onPreview={setPreview} />
                           </td>
                           {productColumns.map((col) => {
                             switch (col.key) {
+                              case "rep":
+                                return (
+                                  <td key={col.key} className="rep">
+                                    <RepCodeCell
+                                      value={row.repCode}
+                                      custom={row.repCustom}
+                                      fallback={row.productCode}
+                                      onSave={(next) => onRepChange([row], next)}
+                                    />
+                                  </td>
+                                );
                               case "code":
                                 return (
                                   <td key={col.key} className="code" title={row.productCode}>
@@ -862,7 +1007,7 @@ export function ProductsView({ products, top }: { products: ProductRow[]; top: R
                         </tr>
                         {isOpen && (
                           <tr className="detail-row">
-                            <td colSpan={productColumns.length + 1}>
+                            <td colSpan={productColumns.length + 1 + (bulkMode ? 1 : 0)}>
                               <LotDetail productCodeLc={row.productCodeLc} />
                             </td>
                           </tr>

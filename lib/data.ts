@@ -4,6 +4,10 @@ export type ProductRow = {
   productCode: string;
   productCodeLc: string;
   productName: string;
+  /** 代表商品コード（同じ商品の型番違いをくくるコード）。決めていない商品は商品コードと同じ */
+  repCode: string;
+  /** 代表商品コードを自分で決めてある（商品コードと違う） */
+  repCustom: boolean;
   qty: number;
   valueJpy: number;
   avgUnitCost: number | null;
@@ -148,7 +152,7 @@ async function fetchAll<T>(build: (from: number, to: number) => PromiseLike<{ da
 export async function fetchProducts(): Promise<ProductRow[]> {
   const db = client();
   type Raw = Record<string, unknown>;
-  const [rows, names, stores] = await Promise.all([
+  const [rows, names, stores, reps] = await Promise.all([
     fetchAll<Raw>((from, to) =>
       db.from("cost_inventory_by_product").select("*").order("product_code_lc").range(from, to),
     ),
@@ -159,7 +163,12 @@ export async function fetchProducts(): Promise<ProductRow[]> {
     fetchAll<Raw>((from, to) =>
       db.from("cost_product_store").select("product_code_lc,goods_tag,store").order("product_code_lc").range(from, to),
     ).catch(() => [] as Raw[]),
+    // zaiko_kingaku.sql の代表商品コードの部分をまだ実行していなくても、商品一覧は表示する（代表商品コード＝商品コード）
+    fetchAll<Raw>((from, to) =>
+      db.from("cost_product_groups").select("product_code_lc,rep_code").order("product_code_lc").range(from, to),
+    ).catch(() => [] as Raw[]),
   ]);
+  const repByCode = new Map(reps.map((row) => [String(row.product_code_lc ?? ""), String(row.rep_code ?? "").trim()]));
   const nameByCode = new Map(
     names.map((row) => [String(row.product_code ?? "").toLowerCase(), String(row.product_name ?? "")]),
   );
@@ -172,6 +181,7 @@ export async function fetchProducts(): Promise<ProductRow[]> {
     productCode: String(row.product_code ?? ""),
     productCodeLc: String(row.product_code_lc ?? ""),
     productName: nameByCode.get(String(row.product_code_lc ?? "")) ?? "",
+    ...repOf(String(row.product_code ?? ""), repByCode.get(String(row.product_code_lc ?? ""))),
     qty: num(row.qty),
     valueJpy: num(row.value_jpy),
     avgUnitCost: numOrNull(row.avg_unit_cost),
@@ -182,6 +192,113 @@ export async function fetchProducts(): Promise<ProductRow[]> {
     goodsTag: (storeByCode.get(String(row.product_code_lc ?? ""))?.goods_tag as string | null | undefined) ?? null,
     imageUrl: productImageUrl(dbCodeByLc.get(String(row.product_code_lc ?? "")) ?? String(row.product_code ?? "")),
   }));
+}
+
+/* ---------------- 代表商品コード ---------------- */
+
+/** 代表商品コードをくらべるときの形（前後の空白なし・小文字） */
+export function repKey(code: string): string {
+  return code.trim().toLowerCase();
+}
+
+function repOf(productCode: string, saved: string | undefined): { repCode: string; repCustom: boolean } {
+  const rep = (saved ?? "").trim();
+  if (!rep || repKey(rep) === repKey(productCode)) return { repCode: productCode, repCustom: false };
+  return { repCode: rep, repCustom: true };
+}
+
+/** 画面の商品一覧に、保存した代表商品コードを反映する（読み直さずにすぐ見た目を変える） */
+export function applyRepCode(products: ProductRow[], codesLc: Iterable<string>, rep: string): ProductRow[] {
+  const target = new Set(codesLc);
+  return products.map((row) => (target.has(row.productCodeLc) ? { ...row, ...repOf(row.productCode, rep) } : row));
+}
+
+/**
+ * 代表商品コードを保存する。
+ * 空欄、または商品コードと同じにしたときは「決めていない」に戻す（行を消す）。
+ */
+export async function saveRepCodes(rows: Pick<ProductRow, "productCode" | "productCodeLc">[], rep: string): Promise<void> {
+  const db = client();
+  const value = rep.trim();
+  const toDelete: string[] = [];
+  const toUpsert: { product_code_lc: string; rep_code: string; updated_at: string }[] = [];
+  const now = new Date().toISOString();
+  for (const row of rows) {
+    if (!row.productCodeLc) continue;
+    if (!value || repKey(value) === repKey(row.productCode)) toDelete.push(row.productCodeLc);
+    else toUpsert.push({ product_code_lc: row.productCodeLc, rep_code: value, updated_at: now });
+  }
+  const explain = (error: { message?: string; code?: string } | null) => {
+    const e = friendly(error);
+    return /テーブルがありません/.test(e.message)
+      ? new Error("代表商品コードの保存先がまだありません。zaiko_kingaku.sql を Supabase の SQL Editor で実行してください。")
+      : e;
+  };
+  for (let i = 0; i < toUpsert.length; i += 500) {
+    const { error } = await db.from("cost_product_groups").upsert(toUpsert.slice(i, i + 500), { onConflict: "product_code_lc" });
+    if (error) throw explain(error);
+  }
+  for (let i = 0; i < toDelete.length; i += 200) {
+    const { error } = await db.from("cost_product_groups").delete().in("product_code_lc", toDelete.slice(i, i + 200));
+    if (error) throw explain(error);
+  }
+}
+
+/** 代表商品（同じ代表商品コードの商品をまとめたもの） */
+export type RepGroup = {
+  /** くらべるときの形（小文字） */
+  key: string;
+  repCode: string;
+  /** 代表商品コードと同じコードの商品の名前。なければ先頭の商品の名前 */
+  productName: string;
+  imageUrl: string;
+  members: ProductRow[];
+  qty: number;
+  valueJpy: number;
+  /** 商品ごとの平均原価の平均（在庫数は考えない。原価が空の商品は数えない） */
+  avgUnitCost: number | null;
+  /** 商品ごとの最新の便の原価の平均（同上） */
+  latestUnitCost: number | null;
+  /** 全商品が同じ店舗ならその店舗、違えば「複数」 */
+  store: string;
+  needsReview: boolean;
+};
+
+function meanOf(values: Array<number | null>): number | null {
+  const nums = values.filter((v): v is number => v !== null);
+  return nums.length ? nums.reduce((sum, v) => sum + v, 0) / nums.length : null;
+}
+
+/** 商品を代表商品コードでまとめる。在庫数・在庫金額は合計、原価は商品ごとの原価の平均 */
+export function buildRepGroups(products: ProductRow[]): RepGroup[] {
+  const byKey = new Map<string, ProductRow[]>();
+  for (const row of products) {
+    const key = repKey(row.repCode);
+    const list = byKey.get(key);
+    if (list) list.push(row);
+    else byKey.set(key, [row]);
+  }
+  const groups: RepGroup[] = [];
+  for (const [key, members] of byKey) {
+    members.sort((a, b) => a.productCodeLc.localeCompare(b.productCodeLc));
+    const own = members.find((row) => row.productCodeLc === key);
+    const head = own ?? members[0];
+    const stores = new Set(members.map((row) => row.store));
+    groups.push({
+      key,
+      repCode: own ? own.productCode : head.repCode,
+      productName: head.productName,
+      imageUrl: head.imageUrl,
+      members,
+      qty: members.reduce((sum, row) => sum + row.qty, 0),
+      valueJpy: members.reduce((sum, row) => sum + row.valueJpy, 0),
+      avgUnitCost: meanOf(members.map((row) => row.avgUnitCost)),
+      latestUnitCost: meanOf(members.map((row) => row.latestUnitCost)),
+      store: stores.size === 1 ? head.store : MULTI_STORE,
+      needsReview: members.some((row) => row.needsReview),
+    });
+  }
+  return groups;
 }
 
 /** 旧原価との比較に使うデータ */

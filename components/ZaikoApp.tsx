@@ -2,6 +2,9 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  applyRepCode,
+  buildRepGroups,
+  saveRepCodes,
   fetchLogs,
   fetchOldCostData,
   fetchProducts,
@@ -31,12 +34,13 @@ import { getSupabaseConfigError, NE_SYNC_WORKER_URL, supabase, ZAIKO_AUTH_STORAG
 import { APP_BUILT_AT, APP_COMMIT, APP_VERSION, fetchNewerVersion, type PublishedVersion } from "@/lib/version";
 import BrandMark from "./BrandMark";
 import { DEFAULT_PERIOD, type Period } from "./PeriodBar";
+import RepProductsView from "./RepProductsView";
 import SettingsPanel from "./SettingsPanel";
 import SyncModal from "./SyncModal";
 import InventorySummary from "./InventorySummary";
 import { LogsView, OldCostView, ProductsView, ShipmentsView, SnapshotsView, TrendView } from "./views";
 
-type Tab = "products" | "shipments" | "snapshots" | "trend" | "oldcost" | "logs";
+type Tab = "products" | "reps" | "shipments" | "snapshots" | "trend" | "oldcost" | "logs";
 
 export default function ZaikoApp() {
   const [authLoading, setAuthLoading] = useState(true);
@@ -141,6 +145,23 @@ export default function ZaikoApp() {
     [products, oldCostData],
   );
 
+  // 代表商品（同じ代表商品コードの商品をまとめたもの）
+  const repGroups = useMemo(() => buildRepGroups(products), [products]);
+  const repCount = useMemo(() => repGroups.filter((g) => g.qty > 0).length, [repGroups]);
+  const [repError, setRepError] = useState<string | null>(null);
+  // 代表商品コードを保存して、読み直さずに画面へ反映する。失敗したら false
+  const handleRepChange = useCallback(async (rows: ProductRow[], rep: string) => {
+    setRepError(null);
+    try {
+      await saveRepCodes(rows, rep);
+      setProducts((current) => applyRepCode(current, rows.map((row) => row.productCodeLc), rep));
+      return true;
+    } catch (err) {
+      setRepError(err instanceof Error ? err.message : "代表商品コードを保存できませんでした。");
+      return false;
+    }
+  }, []);
+
   const totals = useMemo(() => {
     const inStock = products.filter((row) => row.qty > 0);
     return { value: inStock.reduce((sum, row) => sum + row.valueJpy, 0), products: inStock.length };
@@ -203,9 +224,16 @@ export default function ZaikoApp() {
       <button type="button" className="text-btn" onClick={() => void loadAll()}>再読み込み</button>
     </div>
   );
+  const repErrorBanner = repError && (
+    <div className="banner banner--error">
+      代表商品コードを保存できませんでした：{repError}
+      <button type="button" className="text-btn" onClick={() => setRepError(null)}>閉じる</button>
+    </div>
+  );
   const top = (
     <>
       {errorBanner}
+      {repErrorBanner}
       {metrics}
     </>
   );
@@ -250,6 +278,7 @@ export default function ZaikoApp() {
         {(
           [
             ["products", "📦 商品別", locked ? null : totals.products],
+            ["reps", "🗂 代表商品別", locked ? null : repCount],
             ["snapshots", "📅 在庫推移(表)", locked ? null : snapshots.length],
             ["trend", "📈 在庫推移(グラフ)", null],
             ["shipments", "🚚 入庫履歴", locked ? null : shipments.length],
@@ -293,7 +322,8 @@ export default function ZaikoApp() {
         </main>
       ) : (
         <>
-          {tab === "products" && <ProductsView products={products} top={top} />}
+          {tab === "products" && <ProductsView products={products} onRepChange={handleRepChange} top={top} />}
+          {tab === "reps" && <RepProductsView groups={repGroups} products={products} onRepChange={handleRepChange} top={top} />}
           {tab === "shipments" && <ShipmentsView shipments={shipments} top={top} />}
           {tab === "snapshots" && <SnapshotsView snapshots={snapshots} period={period} onPeriodChange={setPeriod} top={top} />}
           {tab === "trend" && <TrendView snapshots={snapshots} period={period} onPeriodChange={setPeriod} top={top} />}

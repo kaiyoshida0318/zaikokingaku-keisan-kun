@@ -257,3 +257,173 @@ left join l on s.prev_at is not null and l.logged_at > s.prev_at and l.logged_at
 group by s.snapshot_date, s.prev_at;
 
 grant select on public.cost_snapshot_movements to authenticated, service_role;
+
+-- =====================================================================
+-- 代表商品コード
+--   同じ商品で型番（色・サイズ・入数など）が分かれているものを、1つの「代表商品コード」でくくる。
+--   ここに行がない商品は、代表商品コード＝商品コード（1商品だけの代表商品）。
+--   画面の「商品別」で代表商品コードを直すと、ここに保存される。商品コードと同じに戻すと行が消える。
+-- =====================================================================
+create table if not exists public.cost_product_groups (
+  product_code_lc  text primary key,          -- 商品コード（小文字）
+  rep_code         text not null,             -- 代表商品コード
+  updated_at       timestamptz not null default now()
+);
+create index if not exists cost_product_groups_rep_idx on public.cost_product_groups (lower(rep_code));
+
+alter table public.cost_product_groups enable row level security;
+drop policy if exists cost_product_groups_authenticated_all on public.cost_product_groups;
+create policy cost_product_groups_authenticated_all
+  on public.cost_product_groups for all to authenticated using (true) with check (true);
+grant select, insert, update, delete on public.cost_product_groups to authenticated, service_role;
+
+-- =====================================================================
+-- ほかのツール（ADcheck / Ycheck など）へ渡すデータ
+--   cost_export() を1回呼ぶと、商品ごと・代表商品ごとの在庫数・原価・在庫金額と、合計・店舗別・日々の記録がまとめて返る。
+--   読めるのはログイン済み（キーを入れた人）だけ。キーなしでは呼べない。
+--   1回の呼び出しで全商品が返るので、1000件ごとに分けて読む必要はない。
+--
+--   SQL Editor で確かめるとき：
+--     select public.cost_export();            -- 全商品（在庫0も含む）
+--     select public.cost_export(true);        -- 在庫がある商品・代表商品だけ
+--     select public.cost_export(false, 31);   -- 日々の記録を直近31日分だけ付ける
+-- =====================================================================
+create or replace function public.cost_export(
+  p_only_in_stock  boolean default false,   -- true = 在庫がある商品・代表商品だけ
+  p_snapshot_days  integer default 400      -- 日々の記録（合計と店舗別）を何日分付けるか。0 = 付けない
+)
+returns jsonb
+language plpgsql
+stable
+as $$
+declare
+  v_has_products boolean := to_regclass('public.products') is not null;
+  v_only         boolean := coalesce(p_only_in_stock, false);
+  v_all          jsonb;   -- 全商品（代表商品の平均は、絞り込みに関係なくここから計算する）
+  v_items        jsonb;
+  v_groups       jsonb;
+  v_totals       jsonb;
+  v_by_store     jsonb;
+  v_snapshots    jsonb;
+  v_reconciled   timestamptz;
+begin
+  -- 商品ごと。商品名は商品DB（products）があれば付ける
+  execute format($q$
+    select coalesce(jsonb_agg(jsonb_build_object(
+             'code',         i.product_code,
+             'code_lc',      i.product_code_lc,
+             'rep_code',     coalesce(nullif(btrim(g.rep_code), ''), i.product_code),
+             'name',         %s,
+             'store',        coalesce(s.store, '未設定'),
+             'qty',          i.qty,
+             'value_jpy',    i.value_jpy,
+             'avg_cost',     i.avg_unit_cost,
+             'latest_cost',  i.latest_unit_cost,
+             'needs_review', coalesce(i.needs_review, false)
+           ) order by i.product_code_lc), '[]'::jsonb)
+      from public.cost_inventory_by_product i
+      left join public.cost_product_store s  on s.product_code_lc = i.product_code_lc
+      left join public.cost_product_groups g on g.product_code_lc = i.product_code_lc
+      %s
+  $q$,
+    case when v_has_products then 'coalesce(p.product_name, '''')' else '''''' end,
+    case when v_has_products then
+      'left join (select lower(product_code) as lc, max(product_name) as product_name
+                    from public.products group by lower(product_code)) p on p.lc = i.product_code_lc'
+    else '' end)
+  into v_all;
+
+  select coalesce(jsonb_agg(e order by e->>'code_lc'), '[]'::jsonb)
+    into v_items
+    from jsonb_array_elements(v_all) e
+   where not v_only or (e->>'qty')::numeric > 0;
+
+  -- 代表商品ごと。在庫数・在庫金額は合計、原価は「商品ごとの原価の平均」（在庫数は考えない。原価が空の商品は数えない）
+  select coalesce(jsonb_agg(jsonb_build_object(
+           'rep_code',      t.rep,
+           'product_count', t.n,
+           'qty',           t.q,
+           'value_jpy',     t.v,
+           'avg_cost',      t.a,
+           'latest_cost',   t.l,
+           'codes',         t.codes
+         ) order by t.k), '[]'::jsonb)
+    into v_groups
+    from (
+      select lower(x.rep_code)              as k,
+             -- 表示用：同じコードの商品があればその書き方、なければ保存された書き方
+             coalesce(max(x.code) filter (where x.code_lc = lower(x.rep_code)), max(x.rep_code)) as rep,
+             count(*)                       as n,
+             coalesce(sum(x.qty), 0)        as q,
+             coalesce(sum(x.value_jpy), 0)  as v,
+             round(avg(x.avg_cost), 4)      as a,
+             round(avg(x.latest_cost), 4)   as l,
+             jsonb_agg(x.code order by x.code_lc) as codes
+        from jsonb_to_recordset(v_all) as x(
+               code text, code_lc text, rep_code text, qty numeric, value_jpy numeric,
+               avg_cost numeric, latest_cost numeric)
+       group by lower(x.rep_code)
+    ) t
+   where not v_only or t.q > 0;
+
+  -- 合計と店舗別（在庫がある商品。画面の上に出ている金額と同じ）
+  with inv as (
+    select i.qty, i.value_jpy, i.needs_review, coalesce(s.store, '未設定') as store
+      from public.cost_inventory_by_product i
+      left join public.cost_product_store s on s.product_code_lc = i.product_code_lc
+     where i.qty > 0
+  )
+  select
+    jsonb_build_object(
+      'value_jpy',          coalesce(sum(value_jpy), 0),
+      'qty',                coalesce(sum(qty), 0),
+      'product_count',      count(*),
+      'needs_review_count', count(*) filter (where needs_review)),
+    coalesce((
+      select jsonb_object_agg(g.store, jsonb_build_object('value_jpy', g.v, 'qty', g.q, 'product_count', g.n))
+        from (select store, sum(value_jpy) as v, sum(qty) as q, count(*) as n from inv group by store) g
+    ), '{}'::jsonb)
+  into v_totals, v_by_store
+  from inv;
+
+  -- 日々の記録（新しい順）。商品ごとの内訳は重いので付けない
+  select coalesce(jsonb_agg(jsonb_build_object(
+           'date',          s.snapshot_date,
+           'taken_at',      s.taken_at,
+           'value_jpy',     s.total_value_jpy,
+           'qty',           s.total_qty,
+           'product_count', s.product_count,
+           'by_store',      (select coalesce(jsonb_object_agg(e.key, jsonb_build_object(
+                                      'value_jpy',     (e.value->>'v')::numeric,
+                                      'qty',           (e.value->>'q')::numeric,
+                                      'product_count', (e.value->>'n')::numeric)), '{}'::jsonb)
+                               from jsonb_each(s.by_store) e)
+         ) order by s.snapshot_date desc), '[]'::jsonb)
+    into v_snapshots
+    from public.cost_inventory_snapshots s
+   where coalesce(p_snapshot_days, 0) > 0
+     and s.snapshot_date > (now() at time zone 'Asia/Tokyo')::date - p_snapshot_days;
+
+  -- 最後にNEの在庫数と照合した日時（在庫数がいつ時点のものか）
+  select max(logged_at) into v_reconciled from public.cost_stock_log;
+
+  return jsonb_build_object(
+    'schema',             1,
+    'generated_at',       now(),
+    'last_reconciled_at', v_reconciled,
+    'totals',             v_totals,
+    'by_store',           v_by_store,
+    'items',              v_items,
+    'groups',             v_groups,
+    'snapshots',          v_snapshots
+  );
+end;
+$$;
+
+-- キーを入れた人だけが呼べる（もとのテーブルもログインなしでは読めない）
+revoke all on function public.cost_export(boolean, integer) from public;
+revoke all on function public.cost_export(boolean, integer) from anon;
+grant execute on function public.cost_export(boolean, integer) to authenticated, service_role;
+
+-- 追加したテーブル・関数を API からすぐ使えるようにする
+notify pgrst, 'reload schema';
