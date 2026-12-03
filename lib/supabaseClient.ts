@@ -1,4 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
+import { authStorage } from "./authStorage";
 
 export const ZAIKO_AUTH_STORAGE_KEY = "zaiko-kingaku-supabase-auth-token";
 
@@ -22,6 +23,8 @@ export const supabase =
     ? createClient(supabaseUrl, supabaseAnonKey, {
         auth: {
           storageKey: ZAIKO_AUTH_STORAGE_KEY,
+          // localStorage の容量切れ（exceeded the quota）を避けるため IndexedDB に置く
+          storage: authStorage,
           persistSession: true,
           autoRefreshToken: true,
           detectSessionInUrl: false,

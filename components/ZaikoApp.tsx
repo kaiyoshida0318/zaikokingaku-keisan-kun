@@ -26,6 +26,7 @@ import {
   setCostRounding,
   yen,
 } from "@/lib/format";
+import { clearAuthStorage } from "@/lib/authStorage";
 import { getSupabaseConfigError, NE_SYNC_WORKER_URL, supabase, ZAIKO_AUTH_STORAGE_KEY } from "@/lib/supabaseClient";
 import { APP_BUILT_AT, APP_COMMIT, APP_VERSION, fetchNewerVersion, type PublishedVersion } from "@/lib/version";
 import BrandMark from "./BrandMark";
@@ -177,11 +178,7 @@ export default function ZaikoApp() {
     try {
       await supabase?.auth.signOut({ scope: "local" });
     } finally {
-      try {
-        window.localStorage.removeItem(ZAIKO_AUTH_STORAGE_KEY);
-      } catch {
-        // ignore
-      }
+      await clearAuthStorage(ZAIKO_AUTH_STORAGE_KEY);
       setAccessToken("");
       setEmail("");
       setProducts([]);
