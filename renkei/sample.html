@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>在庫金額計算くん データ連携の確認</title>
+<style>
+  body { font-family: "Noto Sans JP", system-ui, sans-serif; margin: 24px; color: #171717; background: #f7f5f2; font-size: 14px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  p.lead { color: #6b6b6b; margin: 0 0 16px; }
+  .card { background: #fff; border: 1px solid #e1ded9; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  label { display: block; font-size: 12px; color: #6b6b6b; margin-top: 10px; }
+  input { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #e1ded9; border-radius: 8px; font: inherit; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 14px; }
+  button { border: 0; border-radius: 8px; padding: 9px 16px; font: inherit; font-weight: 600; cursor: pointer; background: #f05a28; color: #fff; }
+  button.sub { background: #fff; color: #6b6b6b; border: 1px solid #e1ded9; }
+  #msg { margin-top: 12px; white-space: pre-wrap; }
+  #msg.err { color: #991b1b; }
+  table { border-collapse: collapse; width: 100%; background: #fff; }
+  th, td { border-bottom: 1px solid #f1efeb; padding: 7px 10px; text-align: left; white-space: nowrap; }
+  th { font-size: 11px; color: #6b6b6b; background: #f7f5f2; position: sticky; top: 0; }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  .wrap { max-height: 60vh; overflow: auto; border: 1px solid #e1ded9; border-radius: 12px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<h1>在庫金額計算くん データ連携の確認</h1>
+<p class="lead">ADcheck / Ycheck に組み込む前に、ここで読めるか確かめます。入れた接続先はこのページを閉じると消えます（キーはブラウザに覚えます）。</p>
+
+<div class="card">
+  <label>NEXT_PUBLIC_SUPABASE_URL<input id="url" placeholder="https://xxxx.supabase.co"></label>
+  <label>NEXT_PUBLIC_SUPABASE_ANON_KEY<input id="anon"></label>
+  <label>NEXT_PUBLIC_ZAIKO_LOGIN_EMAIL<input id="email"></label>
+  <label>キー（在庫金額計算くんと同じ。前に入れてあれば空欄でよい）<input id="key" type="password" autocomplete="off"></label>
+  <div class="row">
+    <button id="load">読む</button>
+    <button id="reload" class="sub">読み直す</button>
+    <button id="out" class="sub">キーを消す</button>
+  </div>
+  <div id="msg"></div>
+</div>
+
+<div class="tabs">
+  <button id="tabItems" class="sub">商品ごと</button>
+  <button id="tabGroups" class="sub">代表商品ごと</button>
+</div>
+<div class="wrap"><table id="tbl"></table></div>
+
+<script src="./zaiko-cost.js"></script>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const yen = (v) => (v === null || v === undefined ? "—" : "¥" + Number(v).toLocaleString("ja-JP", { maximumFractionDigits: 2 }));
+  const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  let data = null, view = "items";
+
+  function client() {
+    return createZaikoCost({ supabaseUrl: $("url").value, anonKey: $("anon").value, loginEmail: $("email").value });
+  }
+  function say(text, isError) { $("msg").textContent = text; $("msg").className = isError ? "err" : ""; }
+
+  function render() {
+    if (!data) return ($("tbl").innerHTML = "");
+    if (view === "items") {
+      $("tbl").innerHTML =
+        "<tr><th>代表商品コード</th><th>商品コード</th><th>商品名</th><th>店舗</th><th class=n>在庫数</th><th class=n>在庫金額</th><th class=n>平均原価</th><th class=n>最新の便の原価</th></tr>" +
+        data.items.map((i) => `<tr><td>${esc(i.rep_code)}</td><td>${esc(i.code)}</td><td>${esc(i.name)}</td><td>${esc(i.store)}</td><td class=n>${Number(i.qty).toLocaleString()}</td><td class=n>${yen(i.value_jpy)}</td><td class=n>${yen(i.avg_cost)}</td><td class=n>${yen(i.latest_cost)}</td></tr>`).join("");
+    } else {
+      $("tbl").innerHTML =
+        "<tr><th>代表商品コード</th><th class=n>商品数</th><th>商品コード</th><th class=n>在庫数</th><th class=n>在庫金額</th><th class=n>平均原価（平均）</th><th class=n>最新の便の原価（平均）</th></tr>" +
+        data.groups.map((g) => `<tr><td>${esc(g.rep_code)}</td><td class=n>${g.product_count}</td><td>${esc(g.codes.join(" "))}</td><td class=n>${Number(g.qty).toLocaleString()}</td><td class=n>${yen(g.value_jpy)}</td><td class=n>${yen(g.avg_cost)}</td><td class=n>${yen(g.latest_cost)}</td></tr>`).join("");
+    }
+  }
+
+  async function run(force) {
+    say("読んでいます…");
+    try {
+      const z = client();
+      if ($("key").value) { await z.signIn($("key").value); $("key").value = ""; }
+      data = await z.load({ force });
+      say(
+        `読めました：商品 ${data.items.length} 件、代表商品 ${data.groups.length} 件、在庫金額 ${yen(data.totals.value_jpy)}\n` +
+        `読んだ日時 ${new Date(data.fetchedAt).toLocaleString("ja-JP")}` +
+        (data.fromCache ? "（前に読んだもの）" : "") + (data.stale ? "（読み直しに失敗。古いかもしれません）" : "") +
+        (data.last_reconciled_at ? `\nNEとの最終照合 ${new Date(data.last_reconciled_at).toLocaleString("ja-JP")}` : ""),
+      );
+      render();
+    } catch (e) {
+      say(e.needsKey ? e.message + "（キーの欄に入れて「読む」を押してください）" : "読めませんでした：" + e.message, true);
+    }
+  }
+  $("load").onclick = () => run(false);
+  $("reload").onclick = () => run(true);
+  $("out").onclick = async () => { try { await client().signOut(); data = null; render(); say("キーを消しました。"); } catch (e) { say(e.message, true); } };
+  $("tabItems").onclick = () => { view = "items"; render(); };
+  $("tabGroups").onclick = () => { view = "groups"; render(); };
+</script>
+</body>
+</html>

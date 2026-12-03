@@ -1,9 +1,17 @@
 import { NE_SYNC_WORKER_URL, supabase } from "./supabaseClient";
 
+export type RepSource = "manual" | "ne" | "self";
+
 export type ProductRow = {
   productCode: string;
   productCodeLc: string;
   productName: string;
+  /** 代表商品コード（同じ商品の型番違いをくくるコード）。画面で直した値 → NEの代表商品コード → 商品コード の順で決まる */
+  repCode: string;
+  /** 代表商品コードがどこから来たか：manual = 画面で直した / ne = NEの代表商品コード / self = 商品コードそのまま */
+  repSource: RepSource;
+  /** NEの代表商品コード（照合のたびにNEから取ってくる。まだ取っていない・NEで空なら null） */
+  neRepCode: string | null;
   qty: number;
   valueJpy: number;
   avgUnitCost: number | null;
@@ -148,7 +156,7 @@ async function fetchAll<T>(build: (from: number, to: number) => PromiseLike<{ da
 export async function fetchProducts(): Promise<ProductRow[]> {
   const db = client();
   type Raw = Record<string, unknown>;
-  const [rows, names, stores] = await Promise.all([
+  const [rows, names, stores, reps, neReps] = await Promise.all([
     fetchAll<Raw>((from, to) =>
       db.from("cost_inventory_by_product").select("*").order("product_code_lc").range(from, to),
     ),
@@ -159,7 +167,17 @@ export async function fetchProducts(): Promise<ProductRow[]> {
     fetchAll<Raw>((from, to) =>
       db.from("cost_product_store").select("product_code_lc,goods_tag,store").order("product_code_lc").range(from, to),
     ).catch(() => [] as Raw[]),
+    // zaiko_kingaku.sql の代表商品コードの部分をまだ実行していなくても、商品一覧は表示する（代表商品コード＝商品コード）
+    fetchAll<Raw>((from, to) =>
+      db.from("cost_product_groups").select("product_code_lc,rep_code").order("product_code_lc").range(from, to),
+    ).catch(() => [] as Raw[]),
+    // NEの代表商品コード（照合のたびに ne-sync-worker が保存する）。列がまだなくても商品一覧は表示する
+    fetchAll<Raw>((from, to) =>
+      db.from("cost_product_tags").select("product_code_lc,ne_rep_code").not("ne_rep_code", "is", null).order("product_code_lc").range(from, to),
+    ).catch(() => [] as Raw[]),
   ]);
+  const neRepByCode = new Map(neReps.map((row) => [String(row.product_code_lc ?? ""), String(row.ne_rep_code ?? "").trim()]));
+  const repByCode = new Map(reps.map((row) => [String(row.product_code_lc ?? ""), String(row.rep_code ?? "").trim()]));
   const nameByCode = new Map(
     names.map((row) => [String(row.product_code ?? "").toLowerCase(), String(row.product_name ?? "")]),
   );
@@ -172,6 +190,11 @@ export async function fetchProducts(): Promise<ProductRow[]> {
     productCode: String(row.product_code ?? ""),
     productCodeLc: String(row.product_code_lc ?? ""),
     productName: nameByCode.get(String(row.product_code_lc ?? "")) ?? "",
+    ...repOf(
+      String(row.product_code ?? ""),
+      repByCode.get(String(row.product_code_lc ?? "")),
+      neRepByCode.get(String(row.product_code_lc ?? "")) || null,
+    ),
     qty: num(row.qty),
     valueJpy: num(row.value_jpy),
     avgUnitCost: numOrNull(row.avg_unit_cost),
@@ -182,6 +205,137 @@ export async function fetchProducts(): Promise<ProductRow[]> {
     goodsTag: (storeByCode.get(String(row.product_code_lc ?? ""))?.goods_tag as string | null | undefined) ?? null,
     imageUrl: productImageUrl(dbCodeByLc.get(String(row.product_code_lc ?? "")) ?? String(row.product_code ?? "")),
   }));
+}
+
+/* ---------------- 代表商品コード ---------------- */
+
+/** 代表商品コードをくらべるときの形（前後の空白なし・小文字） */
+export function repKey(code: string): string {
+  return code.trim().toLowerCase();
+}
+
+/** 画面で直していないときの代表商品コード：NEの代表商品コード、なければ商品コード */
+export function defaultRepCode(row: Pick<ProductRow, "productCode" | "neRepCode">): string {
+  return row.neRepCode || row.productCode;
+}
+
+function repOf(
+  productCode: string,
+  manual: string | undefined,
+  neRepCode: string | null,
+): Pick<ProductRow, "repCode" | "repSource" | "neRepCode"> {
+  const m = (manual ?? "").trim();
+  if (m) return { repCode: m, repSource: "manual", neRepCode };
+  if (neRepCode) return { repCode: neRepCode, repSource: "ne", neRepCode };
+  return { repCode: productCode, repSource: "self", neRepCode };
+}
+
+/** 保存するときの値。空欄、または「直していないときの値」と同じなら、画面で直した値を消す（null） */
+function manualRepFor(row: Pick<ProductRow, "productCode" | "neRepCode">, rep: string): string | null {
+  const value = rep.trim();
+  return !value || repKey(value) === repKey(defaultRepCode(row)) ? null : value;
+}
+
+/** 画面の商品一覧に、保存した代表商品コードを反映する（読み直さずにすぐ見た目を変える） */
+export function applyRepCode(products: ProductRow[], codesLc: Iterable<string>, rep: string): ProductRow[] {
+  const target = new Set(codesLc);
+  return products.map((row) =>
+    target.has(row.productCodeLc)
+      ? { ...row, ...repOf(row.productCode, manualRepFor(row, rep) ?? undefined, row.neRepCode) }
+      : row,
+  );
+}
+
+/**
+ * 代表商品コードを保存する（画面で直した値として）。
+ * 空欄、または直していないときの値（NEの代表商品コード、なければ商品コード）と同じにしたときは、直した値を消す。
+ * NEでくくられている商品を外したいときは、その商品の商品コードを入れる。
+ */
+export async function saveRepCodes(
+  rows: Pick<ProductRow, "productCode" | "productCodeLc" | "neRepCode">[],
+  rep: string,
+): Promise<void> {
+  const db = client();
+  const toDelete: string[] = [];
+  const toUpsert: { product_code_lc: string; rep_code: string; updated_at: string }[] = [];
+  const now = new Date().toISOString();
+  for (const row of rows) {
+    if (!row.productCodeLc) continue;
+    const value = manualRepFor(row, rep);
+    if (value === null) toDelete.push(row.productCodeLc);
+    else toUpsert.push({ product_code_lc: row.productCodeLc, rep_code: value, updated_at: now });
+  }
+  const explain = (error: { message?: string; code?: string } | null) => {
+    const e = friendly(error);
+    return /テーブルがありません/.test(e.message)
+      ? new Error("代表商品コードの保存先がまだありません。zaiko_kingaku.sql を Supabase の SQL Editor で実行してください。")
+      : e;
+  };
+  for (let i = 0; i < toUpsert.length; i += 500) {
+    const { error } = await db.from("cost_product_groups").upsert(toUpsert.slice(i, i + 500), { onConflict: "product_code_lc" });
+    if (error) throw explain(error);
+  }
+  for (let i = 0; i < toDelete.length; i += 200) {
+    const { error } = await db.from("cost_product_groups").delete().in("product_code_lc", toDelete.slice(i, i + 200));
+    if (error) throw explain(error);
+  }
+}
+
+/** 代表商品（同じ代表商品コードの商品をまとめたもの） */
+export type RepGroup = {
+  /** くらべるときの形（小文字） */
+  key: string;
+  repCode: string;
+  /** 代表商品コードと同じコードの商品の名前。なければ先頭の商品の名前 */
+  productName: string;
+  imageUrl: string;
+  members: ProductRow[];
+  qty: number;
+  valueJpy: number;
+  /** 商品ごとの平均原価の平均（在庫数は考えない。原価が空の商品は数えない） */
+  avgUnitCost: number | null;
+  /** 商品ごとの最新の便の原価の平均（同上） */
+  latestUnitCost: number | null;
+  /** 全商品が同じ店舗ならその店舗、違えば「複数」 */
+  store: string;
+  needsReview: boolean;
+};
+
+function meanOf(values: Array<number | null>): number | null {
+  const nums = values.filter((v): v is number => v !== null);
+  return nums.length ? nums.reduce((sum, v) => sum + v, 0) / nums.length : null;
+}
+
+/** 商品を代表商品コードでまとめる。在庫数・在庫金額は合計、原価は商品ごとの原価の平均 */
+export function buildRepGroups(products: ProductRow[]): RepGroup[] {
+  const byKey = new Map<string, ProductRow[]>();
+  for (const row of products) {
+    const key = repKey(row.repCode);
+    const list = byKey.get(key);
+    if (list) list.push(row);
+    else byKey.set(key, [row]);
+  }
+  const groups: RepGroup[] = [];
+  for (const [key, members] of byKey) {
+    members.sort((a, b) => a.productCodeLc.localeCompare(b.productCodeLc));
+    const own = members.find((row) => row.productCodeLc === key);
+    const head = own ?? members[0];
+    const stores = new Set(members.map((row) => row.store));
+    groups.push({
+      key,
+      repCode: own ? own.productCode : head.repCode,
+      productName: head.productName,
+      imageUrl: head.imageUrl,
+      members,
+      qty: members.reduce((sum, row) => sum + row.qty, 0),
+      valueJpy: members.reduce((sum, row) => sum + row.valueJpy, 0),
+      avgUnitCost: meanOf(members.map((row) => row.avgUnitCost)),
+      latestUnitCost: meanOf(members.map((row) => row.latestUnitCost)),
+      store: stores.size === 1 ? head.store : MULTI_STORE,
+      needsReview: members.some((row) => row.needsReview),
+    });
+  }
+  return groups;
 }
 
 /** 旧原価との比較に使うデータ */
